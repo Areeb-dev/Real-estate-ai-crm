@@ -1,0 +1,233 @@
+{
+  "name": "Call Completed → AI Transcript & Interest",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "vapi-end-of-call-ai",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "vapi-eoc-webhook",
+      "name": "Vapi End-of-Call Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [0, 200],
+      "webhookId": "vapi-end-of-call-ai"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const raw = $input.first().json;\nconst body = raw.body || raw;\nconst message = body.message || body;\nconst call = message.call || body.call || {};\nconst type = String(message.type || body.type || '');\nconst status = String(call.status || message.status || '').toLowerCase();\nconst endedReason = String(message.endedReason || call.endedReason || '');\nconst isEndOfCall = /end-of-call-report|end|completed|analysis/i.test(type) || status === 'ended' || status === 'completed';\nconst vapiCallId = call.id || message.call?.id || message.callId || body.callId || '';\nconst customerName = call.customer?.name || message.customer?.name || '';\nconst recordingUrl = message.artifact?.recordingUrl || call.recordingUrl || message.recordingUrl || '';\nconst durationSeconds = call.duration || message.duration || message.artifact?.durationSeconds || null;\nconst webhookTranscript = message.transcript || call.transcript || message.artifact?.transcript || '';\nconst messages = message.messages || call.messages || message.artifact?.messages || [];\nreturn [{\n  json: {\n    isEndOfCall,\n    vapiCallId,\n    customerName,\n    endedReason,\n    recordingUrl,\n    durationSeconds,\n    webhookTranscript,\n    messages,\n    rawPayload: body\n  }\n}];"
+      },
+      "id": "extract-event",
+      "name": "Extract call event",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [260, 200]
+    },
+    {
+      "parameters": {
+        "looseTypeValidation": true,
+        "conditions": {
+          "combinator": "and",
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "is-end",
+              "leftValue": "={{ $json.isEndOfCall }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        }
+      },
+      "id": "end-of-call-if",
+      "name": "End of call?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [500, 200]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ 'https://api.vapi.ai/call/' + $json.vapiCallId }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $vars.VAPI_API_KEY }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "fetch-vapi-call",
+      "name": "Fetch full call from Vapi",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [760, 80],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const event = $('Extract call event').first().json;\nconst api = $input.first().json || {};\nconst msgs = api.messages || api.artifact?.messages || event.messages || [];\nlet fromMessages = '';\nif (Array.isArray(msgs) && msgs.length) {\n  fromMessages = msgs\n    .map(m => (m.role || 'x') + ': ' + (m.message || m.content || ''))\n    .join('\\n');\n}\nconst transcript = [\n  api.transcript,\n  api.artifact?.transcript,\n  event.webhookTranscript,\n  fromMessages\n].find(t => typeof t === 'string' && t.trim().length > 0) || '';\nconst endedReason = String(api.endedReason || event.endedReason || '');\nconst noAnswer = /no-answer|busy|failed|voicemail|silence-timed-out|customer-did-not-answer/i.test(endedReason);\nconst likelyAccepted = !noAnswer && (Boolean(transcript.trim()) || /customer-ended-call|assistant-ended-call|hangup/i.test(endedReason));\nreturn [{\n  json: {\n    vapiCallId: event.vapiCallId || api.id,\n    customerName: event.customerName || api.customer?.name || '',\n    endedReason,\n    likelyAccepted,\n    durationSeconds: api.duration || event.durationSeconds || null,\n    recordingUrl: api.recordingUrl || api.artifact?.recordingUrl || event.recordingUrl || '',\n    transcript,\n    rawPayload: event.rawPayload\n  }\n}];"
+      },
+      "id": "build-transcript",
+      "name": "Build full transcript",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1000, 80]
+    },
+    {
+      "parameters": {
+        "resource": "text",
+        "operation": "response",
+        "modelId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "gpt-4o-mini"
+        },
+        "responses": {
+          "values": [
+            {
+              "type": "text",
+              "role": "system",
+              "content": "You analyze real-estate outbound phone call transcripts. Return ONLY valid JSON with keys: summary (string), callAccepted (boolean: true if a human answered and a conversation happened), interested (boolean), interestScore (0-100 integer), interestLevel (HIGH|MEDIUM|LOW|NONE), leadStatus (INTERESTED|FOLLOW_UP|PENDING|NOT_INTERESTED), recommendedAction (string), reasoning (short string). If the call was not answered, voicemail, busy, or failed: callAccepted=false, interested=false, interestScore<=20, leadStatus=PENDING. If answered and clearly interested: interested=true, leadStatus=INTERESTED. If answered but unsure: leadStatus=FOLLOW_UP. If answered and declined: leadStatus=NOT_INTERESTED."
+            },
+            {
+              "type": "text",
+              "role": "user",
+              "content": "=Customer: {{ $json.customerName || \"Unknown\" }}\nEnded reason: {{ $json.endedReason || \"unknown\" }}\nLikely accepted (heuristic): {{ $json.likelyAccepted }}\n\nFull transcript:\n{{ $json.transcript || \"(empty transcript)\" }}"
+            }
+          ]
+        },
+        "simplify": true,
+        "options": {
+          "temperature": 0.2,
+          "maxTokens": 800,
+          "textFormat": {
+            "textOptions": {
+              "type": "json_object"
+            }
+          }
+        }
+      },
+      "id": "ai-summarize",
+      "name": "AI summarize & decide",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 2.3,
+      "position": [1240, 80]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const base = $('Build full transcript').first().json;\nconst ai = $input.first().json || {};\nlet text = ai.output || ai.text || ai.content || '';\nif (typeof text !== 'string') text = JSON.stringify(text);\ntext = String(text).trim();\nif (text.indexOf('{') > 0) text = text.slice(text.indexOf('{'));\nif (text.lastIndexOf('}') >= 0) text = text.slice(0, text.lastIndexOf('}') + 1);\nlet parsed = {};\ntry { parsed = JSON.parse(text); } catch (e) {\n  parsed = {\n    summary: String(text).slice(0, 500) || 'AI parse failed',\n    callAccepted: Boolean(base.likelyAccepted),\n    interested: false,\n    interestScore: base.likelyAccepted ? 40 : 10,\n    interestLevel: 'UNKNOWN',\n    leadStatus: base.likelyAccepted ? 'FOLLOW_UP' : 'PENDING',\n    recommendedAction: 'Manual review',\n    reasoning: 'Fallback after JSON parse error'\n  };\n}\nconst interestScore = Math.max(0, Math.min(100, Number(parsed.interestScore ?? 0)));\nconst interestLevel = parsed.interestLevel || (interestScore >= 75 ? 'HIGH' : interestScore >= 50 ? 'MEDIUM' : interestScore >= 25 ? 'LOW' : 'NONE');\nconst callAccepted = Boolean(parsed.callAccepted);\nconst interested = Boolean(parsed.interested);\nlet leadStatus = parsed.leadStatus;\nif (!leadStatus) {\n  if (!callAccepted) leadStatus = 'PENDING';\n  else if (interested || interestScore >= 75) leadStatus = 'INTERESTED';\n  else if (interestScore >= 50) leadStatus = 'FOLLOW_UP';\n  else leadStatus = 'NOT_INTERESTED';\n}\nreturn [{\n  json: {\n    vapiCallId: base.vapiCallId,\n    status: callAccepted ? 'COMPLETED' : 'MISSED',\n    durationSeconds: base.durationSeconds,\n    recordingUrl: base.recordingUrl,\n    transcript: base.transcript,\n    summary: parsed.summary || '',\n    callAccepted,\n    interested,\n    interestScore,\n    interestLevel,\n    leadStatus,\n    recommendedAction: parsed.recommendedAction || '',\n    reasoning: parsed.reasoning || '',\n    extractedRequirements: {\n      callAccepted,\n      interested,\n      endedReason: base.endedReason,\n      reasoning: parsed.reasoning || ''\n    },\n    rawPayload: base.rawPayload\n  }\n}];"
+      },
+      "id": "parse-ai",
+      "name": "Parse AI decision",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1480, 80]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{$vars.BASE_URL}}/api/outbound/n8n/calls/result",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-n8n-secret",
+              "value": "change-me-n8n-secret"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"vapiCallId\": \"{{ $json.vapiCallId }}\",\n  \"status\": \"{{ $json.status }}\",\n  \"durationSeconds\": {{ $json.durationSeconds || null }},\n  \"recordingUrl\": {{ $json.recordingUrl ? JSON.stringify($json.recordingUrl) : null }},\n  \"transcript\": {{ JSON.stringify($json.transcript || \"\") }},\n  \"summary\": {{ JSON.stringify($json.summary || \"\") }},\n  \"interestScore\": {{ $json.interestScore }},\n  \"interestLevel\": \"{{ $json.interestLevel }}\",\n  \"leadStatus\": \"{{ $json.leadStatus }}\",\n  \"recommendedAction\": {{ JSON.stringify($json.recommendedAction || \"\") }},\n  \"extractedRequirements\": {{ JSON.stringify($json.extractedRequirements || {}) }}\n}",
+        "options": {}
+      },
+      "id": "write-crm",
+      "name": "Write result to CRM DB",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1720, 80]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { ok: true, analyzed: true } }}"
+      },
+      "id": "respond-ok",
+      "name": "Respond OK",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1960, 80]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { ok: true, skipped: true } }}"
+      },
+      "id": "respond-skip",
+      "name": "Respond skip",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [760, 320]
+    }
+  ],
+  "connections": {
+    "Vapi End-of-Call Webhook": {
+      "main": [[{ "node": "Extract call event", "type": "main", "index": 0 }]]
+    },
+    "Extract call event": {
+      "main": [[{ "node": "End of call?", "type": "main", "index": 0 }]]
+    },
+    "End of call?": {
+      "main": [
+        [{ "node": "Fetch full call from Vapi", "type": "main", "index": 0 }],
+        [{ "node": "Respond skip", "type": "main", "index": 0 }]
+      ]
+    },
+    "Fetch full call from Vapi": {
+      "main": [[{ "node": "Build full transcript", "type": "main", "index": 0 }]]
+    },
+    "Build full transcript": {
+      "main": [[{ "node": "AI summarize & decide", "type": "main", "index": 0 }]]
+    },
+    "AI summarize & decide": {
+      "main": [[{ "node": "Parse AI decision", "type": "main", "index": 0 }]]
+    },
+    "Parse AI decision": {
+      "main": [[{ "node": "Write result to CRM DB", "type": "main", "index": 0 }]]
+    },
+    "Write result to CRM DB": {
+      "main": [[{ "node": "Respond OK", "type": "main", "index": 0 }]]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {},
+  "tags": []
+}
