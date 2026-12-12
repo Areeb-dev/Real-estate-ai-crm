@@ -1,7 +1,15 @@
-import { CallStatus, CampaignLeadStatus, CampaignStatus, Prisma } from "@prisma/client";
+import {
+  CallStatus,
+  CampaignLeadStatus,
+  CampaignStatus,
+  Prisma,
+  PropertyType,
+  PurchasePreference,
+} from "@prisma/client";
 import { prisma } from "../config/prisma";
 import { AppError } from "../utils/errors";
 import { emitCallUpdate, emitDashboardRefresh } from "../sockets";
+import { analyzeTranscriptLocally } from "./analysis.service";
 
 /**
  * Thin data helpers for n8n. Orchestration (looping, pacing, retries) lives in n8n —
@@ -144,6 +152,12 @@ export async function recordOutboundCallResult(input: {
   leadStatus?: string;
   recommendedAction?: string;
   extractedRequirements?: unknown;
+  propertyType?: string;
+  location?: string;
+  budgetMin?: number;
+  budgetMax?: number;
+  purchaseTimeline?: string;
+  customerIntent?: string;
   rawPayload?: unknown;
 }) {
   const call = input.callId
@@ -170,6 +184,55 @@ export async function recordOutboundCallResult(input: {
   const nextStatus = input.status
     ? statusMap[input.status] || CallStatus.COMPLETED
     : CallStatus.COMPLETED;
+
+  const extracted =
+    input.extractedRequirements && typeof input.extractedRequirements === "object"
+      ? (input.extractedRequirements as Record<string, unknown>)
+      : {};
+
+  // Fill Property / Location / Budget / Timeline / Intent from payload, extractedRequirements,
+  // or by parsing summary+transcript (n8n often only sends free-text summary).
+  const derived = analyzeTranscriptLocally(
+    [input.transcript, input.summary].filter(Boolean).join("\n"),
+    call.customerName
+  );
+
+  const propertyType = parseEnum(
+    PropertyType,
+    input.propertyType ?? extracted.propertyType ?? derived.propertyType
+  );
+  const customerIntent = parseEnum(
+    PurchasePreference,
+    input.customerIntent ?? extracted.customerIntent ?? extracted.intent ?? derived.customerIntent
+  );
+  const location =
+    asNonEmptyString(input.location) ||
+    asNonEmptyString(extracted.location) ||
+    derived.location;
+  const purchaseTimeline =
+    asNonEmptyString(input.purchaseTimeline) ||
+    asNonEmptyString(extracted.purchaseTimeline) ||
+    asNonEmptyString(extracted.timeline) ||
+    derived.purchaseTimeline;
+  const budgetMin =
+    asFiniteNumber(input.budgetMin) ??
+    asFiniteNumber(extracted.budgetMin) ??
+    derived.budgetMin;
+  const budgetMax =
+    asFiniteNumber(input.budgetMax) ??
+    asFiniteNumber(extracted.budgetMax) ??
+    derived.budgetMax;
+
+  const mergedExtracted: Record<string, unknown> = {
+    ...derived.extractedRequirements,
+    ...extracted,
+    propertyType: propertyType ?? null,
+    location: location ?? null,
+    budgetMin: budgetMin ?? null,
+    budgetMax: budgetMax ?? null,
+    purchaseTimeline: purchaseTimeline ?? null,
+    customerIntent: customerIntent ?? null,
+  };
 
   const updated = await prisma.call.update({
     where: { id: call.id },
@@ -199,25 +262,43 @@ export async function recordOutboundCallResult(input: {
       create: {
         callId: call.id,
         summary: input.summary,
+        propertyType: propertyType ?? undefined,
+        location,
+        budgetMin,
+        budgetMax,
+        purchaseTimeline,
+        customerIntent: customerIntent ?? PurchasePreference.UNKNOWN,
         interestScore: input.interestScore ?? 0,
         interestLevel: (input.interestLevel as never) || "UNKNOWN",
         recommendedAction: input.recommendedAction,
-        extractedRequirements: (input.extractedRequirements as Prisma.InputJsonValue) ?? undefined,
+        extractedRequirements: mergedExtracted as Prisma.InputJsonValue,
       },
       update: {
         summary: input.summary,
+        propertyType: propertyType ?? undefined,
+        location,
+        budgetMin,
+        budgetMax,
+        purchaseTimeline,
+        customerIntent: customerIntent ?? undefined,
         interestScore: input.interestScore ?? 0,
         interestLevel: (input.interestLevel as never) || undefined,
         recommendedAction: input.recommendedAction,
-        extractedRequirements: (input.extractedRequirements as Prisma.InputJsonValue) ?? undefined,
+        extractedRequirements: mergedExtracted as Prisma.InputJsonValue,
       },
     });
   }
 
-  if (call.leadId && input.leadStatus) {
+  if (call.leadId && (input.leadStatus || propertyType || location || budgetMin != null || budgetMax != null)) {
     await prisma.lead.update({
       where: { id: call.leadId },
-      data: { status: input.leadStatus as never },
+      data: {
+        ...(input.leadStatus ? { status: input.leadStatus as never } : {}),
+        ...(propertyType ? { propertyType } : {}),
+        ...(location ? { preferredLocation: location } : {}),
+        ...(budgetMin != null ? { budgetMin } : {}),
+        ...(budgetMax != null ? { budgetMax } : {}),
+      },
     });
   }
 
@@ -287,4 +368,29 @@ export async function markCampaignLeadFailed(input: {
     return { ok: true };
   }
   throw new AppError("campaignLeadId or campaignId+leadId required", 400);
+}
+
+function asNonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+function asFiniteNumber(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value.trim()) {
+    const n = Number(value);
+    if (Number.isFinite(n)) return n;
+  }
+  return undefined;
+}
+
+function parseEnum<T extends Record<string, string>>(
+  enumObj: T,
+  value: unknown
+): T[keyof T] | undefined {
+  if (typeof value !== "string" || !value.trim()) return undefined;
+  const normalized = value.trim().toUpperCase();
+  const values = Object.values(enumObj) as string[];
+  return values.includes(normalized) ? (normalized as T[keyof T]) : undefined;
 }

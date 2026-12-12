@@ -50,7 +50,7 @@
         },
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={\n  \"vapiCallId\": \"{{ $json.vapiCallId }}\",\n  \"status\": \"{{ $json.status }}\",\n  \"durationSeconds\": {{ $json.durationSeconds || null }},\n  \"recordingUrl\": {{ $json.recordingUrl ? JSON.stringify($json.recordingUrl) : null }},\n  \"transcript\": {{ JSON.stringify($json.transcript || '') }},\n  \"summary\": {{ JSON.stringify($json.summary || '') }},\n  \"interestScore\": {{ $json.interestScore }},\n  \"interestLevel\": \"{{ $json.interestLevel }}\",\n  \"leadStatus\": \"{{ $json.leadStatus }}\",\n  \"recommendedAction\": {{ JSON.stringify($json.recommendedAction || '') }}\n}",
+        "jsonBody": "={{ JSON.stringify({\n  vapiCallId: $json.vapiCallId,\n  status: $json.status,\n  durationSeconds: $json.durationSeconds ?? null,\n  recordingUrl: $json.recordingUrl || null,\n  transcript: $json.transcript || '',\n  summary: $json.summary || '',\n  interestScore: $json.interestScore ?? 0,\n  interestLevel: $json.interestLevel || 'NONE',\n  leadStatus: $json.leadStatus || 'PENDING',\n  recommendedAction: $json.recommendedAction || ''\n}) }}",
         "options": {}
       },
       "id": "write-db",

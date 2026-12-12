@@ -46,13 +46,17 @@ export function analyzeTranscriptLocally(transcript: string, customerName?: stri
     }
   }
 
-  const budgetMatches = [...text.matchAll(/(?:budget|price|upto|under|around)?\s*(?:PKR|Rs\.?|\$)?\s*([\d,]+(?:\.\d+)?)\s*(k|m|lac|lakh|crore)?/gi)];
+  const budgetMatches = [
+    ...text.matchAll(
+      /(?:budget|price|upto|under|around|of)?\s*(?:PKR|Rs\.?|\$)?\s*([\d,]+(?:\.\d+)?)\s*(k|m|lac|lakh|crore)?/gi
+    ),
+  ];
   const budgets = budgetMatches
     .map((m) => normalizeBudget(m[1], m[2]))
-    .filter((n): n is number => typeof n === "number");
+    .filter((n): n is number => typeof n === "number" && n >= 100_000);
 
-  const locationMatch = text.match(/(?:in|at|near|location|area)\s+([A-Za-z][A-Za-z\s-]{2,40})/i);
-  const timelineMatch = text.match(/(?:within|in|by|timeline|month|week|asap|immediately)[^\n.]{0,40}/i);
+  const location = extractLocation(text);
+  const purchaseTimeline = extractTimeline(text);
 
   const positive = (text.match(/\b(interested|yes|looking|want|need|ready|serious|definitely)\b/gi) || []).length;
   const negative = (text.match(/\b(not interested|no thanks|busy|later|don't|dont|nahi)\b/gi) || []).length;
@@ -77,22 +81,56 @@ export function analyzeTranscriptLocally(transcript: string, customerName?: stri
         ? `Conversation with ${customerName || "customer"} captured. Intent: ${intent}. Interest score: ${interestScore}.`
         : "No transcript available for analysis.",
     propertyType,
-    location: locationMatch?.[1]?.trim(),
+    location,
     budgetMin: budgets.length ? Math.min(...budgets) : undefined,
     budgetMax: budgets.length ? Math.max(...budgets) : undefined,
-    purchaseTimeline: timelineMatch?.[0]?.trim(),
+    purchaseTimeline,
     customerIntent: intent,
     interestLevel,
     interestScore,
     extractedRequirements: {
       intent,
       propertyType: propertyType ?? null,
-      location: locationMatch?.[1]?.trim() ?? null,
+      location: location ?? null,
       budgets,
-      timeline: timelineMatch?.[0]?.trim() ?? null,
+      timeline: purchaseTimeline ?? null,
     },
     recommendedAction,
   };
+}
+
+const LOCATION_STOP =
+  /^(buying|selling|renting|looking|searching|a|an|the|this|that|our|your|their|need|want|interested|with|and|for|to|of|by)$/i;
+
+function cleanLocationName(raw: string): string | undefined {
+  const parts = raw
+    .trim()
+    .split(/\s+/)
+    .filter((part) => !LOCATION_STOP.test(part));
+  if (!parts.length) return undefined;
+  // Prefer first 1–3 title-ish tokens (e.g. "Gulshan", "DHA Phase")
+  return parts.slice(0, 3).join(" ");
+}
+
+function extractLocation(text: string): string | undefined {
+  const propertyNear = text.match(
+    /(?:apartment|flat|house|villa|plot|property|office|commercial)\s+in\s+([A-Za-z][A-Za-z\s-]{1,40}?)(?=\s+(?:with|and|for|to|of|by|budget|,|\.|$))/i
+  );
+  const fromProperty = propertyNear?.[1] ? cleanLocationName(propertyNear[1]) : undefined;
+  if (fromProperty) return fromProperty;
+
+  const candidates = [...text.matchAll(/\bin\s+([A-Za-z][A-Za-z\s-]{2,40}?)(?=\s+(?:with|and|for|to|of|by|budget|,|\.|$))/gi)]
+    .map((m) => cleanLocationName(m[1]))
+    .filter((name): name is string => Boolean(name));
+
+  return candidates[0];
+}
+
+function extractTimeline(text: string): string | undefined {
+  const match = text.match(
+    /(?:by the end of (?:the )?\w+|within\s+\d+\s+\w+|in\s+\d+\s+\w+|asap|immediately|this month|next month|end of (?:the )?month)/i
+  );
+  return match?.[0]?.trim();
 }
 
 export async function analyzeWithOptionalLLM(

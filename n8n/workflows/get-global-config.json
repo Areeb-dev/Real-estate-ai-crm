@@ -1,0 +1,64 @@
+{
+  "name": "Get Global Config",
+  "nodes": [
+    {
+      "parameters": {
+        "inputSource": "workflowInputs",
+        "workflowInputs": {
+          "values": [
+            { "name": "mode", "type": "string" },
+            { "name": "key", "type": "string" }
+          ]
+        }
+      },
+      "id": "exec-trigger",
+      "name": "When called by another workflow",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.3,
+      "position": [0, 0]
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "global_config"
+        },
+        "returnAll": true,
+        "filters": { "conditions": [] }
+      },
+      "id": "read-table",
+      "name": "Read global_config",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [260, 0]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const triggerData = $('When called by another workflow').first().json || {};\nconst mode = String(triggerData.mode || 'all').toLowerCase();\nconst requestedKey = triggerData.key ? String(triggerData.key).trim() : '';\n\nconst rows = $input.all().map(i => i.json).filter(r => r && r.key);\nif (!rows.length) {\n  throw new Error('Failed to load global_config: no rows returned. Check the Data Table exists and is readable.');\n}\n\nconst config = {};\nconst duplicates = [];\nconst emptyKeys = [];\n\nfor (const row of rows) {\n  const k = String(row.key).trim();\n  if (!k) continue;\n  if (Object.prototype.hasOwnProperty.call(config, k)) duplicates.push(k);\n  const v = row.value == null ? '' : String(row.value);\n  if (!v.trim()) emptyKeys.push(k);\n  config[k] = v;\n}\n\nif (duplicates.length) {\n  throw new Error('Duplicate configuration keys in global_config: ' + [...new Set(duplicates)].join(', '));\n}\n\nif (mode === 'one') {\n  if (!requestedKey) {\n    throw new Error('Configuration key is required when mode=one');\n  }\n  if (!Object.prototype.hasOwnProperty.call(config, requestedKey)) {\n    throw new Error('Missing required configuration key: ' + requestedKey);\n  }\n  if (!String(config[requestedKey] || '').trim()) {\n    throw new Error('Configuration key \"' + requestedKey + '\" has an empty value');\n  }\n  return [{ json: { mode: 'one', key: requestedKey, value: config[requestedKey], config: { [requestedKey]: config[requestedKey] } } }];\n}\n\nconst required = ['BASE_URL', 'VAPI_ASSISTANT_ID', 'VAPI_PHONE_NUMBER_ID'];\nconst missing = required.filter(k => !Object.prototype.hasOwnProperty.call(config, k) || !String(config[k] || '').trim());\nif (missing.length) {\n  throw new Error('Missing or empty required configuration keys: ' + missing.join(', '));\n}\n\nreturn [{ json: { mode: 'all', config, keys: Object.keys(config), emptyKeys } }];"
+      },
+      "id": "normalize",
+      "name": "Normalize and validate config",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [520, 0]
+    }
+  ],
+  "connections": {
+    "When called by another workflow": {
+      "main": [[{ "node": "Read global_config", "type": "main", "index": 0 }]]
+    },
+    "Read global_config": {
+      "main": [[{ "node": "Normalize and validate config", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "active": true
+}
