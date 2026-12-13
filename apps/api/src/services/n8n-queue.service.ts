@@ -9,7 +9,7 @@ import {
 import { prisma } from "../config/prisma";
 import { AppError } from "../utils/errors";
 import { emitCallUpdate, emitDashboardRefresh } from "../sockets";
-import { analyzeTranscriptLocally } from "./analysis.service";
+import { analyzeTranscriptLocally, hasMeaningfulConversation } from "./analysis.service";
 
 /**
  * Thin data helpers for n8n. Orchestration (looping, pacing, retries) lives in n8n —
@@ -142,6 +142,9 @@ export async function recordOutboundCallStarted(input: {
 export async function recordOutboundCallResult(input: {
   vapiCallId?: string;
   callId?: string;
+  /** Lookup fallback when vapiCallId is missing/wrong */
+  customerPhone?: string;
+  phone?: string;
   status?: string;
   durationSeconds?: number;
   recordingUrl?: string;
@@ -160,13 +163,40 @@ export async function recordOutboundCallResult(input: {
   customerIntent?: string;
   rawPayload?: unknown;
 }) {
-  const call = input.callId
+  let call = input.callId
     ? await prisma.call.findUnique({ where: { id: input.callId } })
     : input.vapiCallId
       ? await prisma.call.findUnique({ where: { vapiCallId: input.vapiCallId } })
       : null;
 
-  if (!call) throw new AppError("Call not found", 404);
+  // Fallback: find latest call for this phone (n8n often has phone even when vapi id mismatches)
+  if (!call) {
+    const phone = input.customerPhone || input.phone;
+    if (phone) {
+      call = await findLatestCallByPhone(phone);
+    }
+  }
+
+  if (!call) {
+    throw new AppError(
+      "Call not found. Pass callId, vapiCallId, or customerPhone/phone.",
+      404
+    );
+  }
+
+  // If we matched by phone and a new vapiCallId was provided, attach it when free
+  if (input.vapiCallId && call.vapiCallId !== input.vapiCallId) {
+    const taken = await prisma.call.findUnique({
+      where: { vapiCallId: input.vapiCallId },
+      select: { id: true },
+    });
+    if (!taken) {
+      call = await prisma.call.update({
+        where: { id: call.id },
+        data: { vapiCallId: input.vapiCallId },
+      });
+    }
+  }
 
   const statusMap: Record<string, CallStatus> = {
     completed: CallStatus.COMPLETED,
@@ -181,14 +211,12 @@ export async function recordOutboundCallResult(input: {
     IN_PROGRESS: CallStatus.IN_PROGRESS,
   };
 
-  const nextStatus = input.status
-    ? statusMap[input.status] || CallStatus.COMPLETED
-    : CallStatus.COMPLETED;
-
   const extracted =
     input.extractedRequirements && typeof input.extractedRequirements === "object"
       ? (input.extractedRequirements as Record<string, unknown>)
       : {};
+
+  const conversation = hasMeaningfulConversation(input.transcript);
 
   // Fill Property / Location / Budget / Timeline / Intent from payload, extractedRequirements,
   // or by parsing summary+transcript (n8n often only sends free-text summary).
@@ -196,6 +224,43 @@ export async function recordOutboundCallResult(input: {
     [input.transcript, input.summary].filter(Boolean).join("\n"),
     call.customerName
   );
+
+  // n8n sometimes marks answered calls MISSED with empty summary/score=0.
+  // Prefer derived analysis whenever the payload analysis is empty/zero but transcript exists.
+  const payloadSummary = asNonEmptyString(input.summary);
+  const payloadAction = asNonEmptyString(input.recommendedAction);
+  const payloadScore =
+    input.interestScore != null && Number.isFinite(Number(input.interestScore))
+      ? Number(input.interestScore)
+      : null;
+  const analysisEmpty =
+    !payloadSummary && (payloadScore == null || payloadScore === 0) && !payloadAction;
+
+  const summary = payloadSummary || (conversation || analysisEmpty ? derived.summary : undefined);
+  const interestScore =
+    !analysisEmpty && payloadScore != null ? payloadScore : derived.interestScore;
+  const interestLevel =
+    asNonEmptyString(input.interestLevel) && !analysisEmpty
+      ? input.interestLevel
+      : derived.interestLevel;
+  const recommendedAction =
+    payloadAction || (conversation || analysisEmpty ? derived.recommendedAction : undefined);
+
+  let nextStatus = input.status
+    ? statusMap[input.status] || CallStatus.COMPLETED
+    : CallStatus.COMPLETED;
+  if (
+    conversation &&
+    (nextStatus === CallStatus.MISSED || nextStatus === CallStatus.FAILED)
+  ) {
+    nextStatus = CallStatus.COMPLETED;
+  }
+
+  let leadStatus = asNonEmptyString(input.leadStatus);
+  if (conversation && (!leadStatus || leadStatus === "PENDING") && analysisEmpty) {
+    if (interestScore >= 75) leadStatus = "INTERESTED";
+    else if (interestScore >= 50) leadStatus = "FOLLOW_UP";
+  }
 
   const propertyType = parseEnum(
     PropertyType,
@@ -226,6 +291,9 @@ export async function recordOutboundCallResult(input: {
   const mergedExtracted: Record<string, unknown> = {
     ...derived.extractedRequirements,
     ...extracted,
+    callAccepted: conversation || Boolean(extracted.callAccepted),
+    interested:
+      interestScore >= 50 || Boolean(extracted.interested) || leadStatus === "INTERESTED",
     propertyType: propertyType ?? null,
     location: location ?? null,
     budgetMin: budgetMin ?? null,
@@ -239,61 +307,64 @@ export async function recordOutboundCallResult(input: {
     data: {
       status: nextStatus,
       endedAt: new Date(),
-      durationSeconds: input.durationSeconds,
-      recordingUrl: input.recordingUrl,
-      summary: input.summary,
-      interestScore: input.interestScore,
-      interestLevel: (input.interestLevel as never) || undefined,
+      durationSeconds: input.durationSeconds ?? undefined,
+      recordingUrl: asNonEmptyString(input.recordingUrl) || undefined,
+      summary: summary || undefined,
+      interestScore,
+      interestLevel: (interestLevel as never) || undefined,
       rawPayload: (input.rawPayload as Prisma.InputJsonValue) ?? undefined,
     },
   });
 
-  if (input.transcript) {
+  if (asNonEmptyString(input.transcript)) {
     await prisma.callTranscript.upsert({
       where: { callId: call.id },
-      create: { callId: call.id, content: input.transcript },
-      update: { content: input.transcript },
+      create: { callId: call.id, content: input.transcript! },
+      update: { content: input.transcript! },
     });
   }
 
-  if (input.summary || input.interestScore != null) {
+  if (summary || interestScore != null || conversation) {
     await prisma.callAnalysis.upsert({
       where: { callId: call.id },
       create: {
         callId: call.id,
-        summary: input.summary,
+        summary: summary || undefined,
         propertyType: propertyType ?? undefined,
         location,
         budgetMin,
         budgetMax,
         purchaseTimeline,
         customerIntent: customerIntent ?? PurchasePreference.UNKNOWN,
-        interestScore: input.interestScore ?? 0,
-        interestLevel: (input.interestLevel as never) || "UNKNOWN",
-        recommendedAction: input.recommendedAction,
+        interestScore: interestScore ?? 0,
+        interestLevel: (interestLevel as never) || "UNKNOWN",
+        recommendedAction: recommendedAction || undefined,
         extractedRequirements: mergedExtracted as Prisma.InputJsonValue,
       },
       update: {
-        summary: input.summary,
+        summary: summary || undefined,
         propertyType: propertyType ?? undefined,
         location,
         budgetMin,
         budgetMax,
         purchaseTimeline,
         customerIntent: customerIntent ?? undefined,
-        interestScore: input.interestScore ?? 0,
-        interestLevel: (input.interestLevel as never) || undefined,
-        recommendedAction: input.recommendedAction,
+        interestScore: interestScore ?? 0,
+        interestLevel: (interestLevel as never) || undefined,
+        recommendedAction: recommendedAction || undefined,
         extractedRequirements: mergedExtracted as Prisma.InputJsonValue,
       },
     });
   }
 
-  if (call.leadId && (input.leadStatus || propertyType || location || budgetMin != null || budgetMax != null)) {
+  if (
+    call.leadId &&
+    (leadStatus || propertyType || location || budgetMin != null || budgetMax != null)
+  ) {
     await prisma.lead.update({
       where: { id: call.leadId },
       data: {
-        ...(input.leadStatus ? { status: input.leadStatus as never } : {}),
+        ...(leadStatus ? { status: leadStatus as never } : {}),
         ...(propertyType ? { propertyType } : {}),
         ...(location ? { preferredLocation: location } : {}),
         ...(budgetMin != null ? { budgetMin } : {}),
@@ -368,6 +439,57 @@ export async function markCampaignLeadFailed(input: {
     return { ok: true };
   }
   throw new AppError("campaignLeadId or campaignId+leadId required", 400);
+}
+
+async function findLatestCallByPhone(phone: string) {
+  const variants = phoneLookupVariants(phone);
+  if (!variants.length) return null;
+
+  // Prefer exact match on call.customerPhone, then lead.phone
+  const byCallPhone = await prisma.call.findFirst({
+    where: { customerPhone: { in: variants } },
+    orderBy: [{ startedAt: "desc" }, { createdAt: "desc" }],
+  });
+  if (byCallPhone) return byCallPhone;
+
+  const byLeadPhone = await prisma.call.findFirst({
+    where: { lead: { phone: { in: variants } } },
+    orderBy: [{ startedAt: "desc" }, { createdAt: "desc" }],
+  });
+  if (byLeadPhone) return byLeadPhone;
+
+  // Last resort: match on last 10 digits (local format differences)
+  const digits = phone.replace(/\D/g, "");
+  const tail = digits.slice(-10);
+  if (tail.length < 10) return null;
+
+  return prisma.call.findFirst({
+    where: {
+      OR: [
+        { customerPhone: { endsWith: tail } },
+        { lead: { phone: { endsWith: tail } } },
+      ],
+    },
+    orderBy: [{ startedAt: "desc" }, { createdAt: "desc" }],
+  });
+}
+
+function phoneLookupVariants(phone: string): string[] {
+  const raw = phone.trim();
+  if (!raw) return [];
+  const digits = raw.replace(/\D/g, "");
+  const withPlus = raw.startsWith("+") ? raw.replace(/\s+/g, "") : `+${digits}`;
+  const variants = new Set<string>([raw, withPlus, digits]);
+
+  if (digits.startsWith("92") && digits.length >= 12) {
+    variants.add(`+${digits}`);
+    variants.add(`0${digits.slice(2)}`);
+  } else if (digits.startsWith("0") && digits.length === 11) {
+    variants.add(`+92${digits.slice(1)}`);
+    variants.add(`92${digits.slice(1)}`);
+  }
+
+  return [...variants].filter(Boolean);
 }
 
 function asNonEmptyString(value: unknown): string | undefined {

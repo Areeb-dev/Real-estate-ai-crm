@@ -48,7 +48,10 @@ export function analyzeTranscriptLocally(transcript: string, customerName?: stri
 
   const budgetMatches = [
     ...text.matchAll(
-      /(?:budget|price|upto|under|around|of)?\s*(?:PKR|Rs\.?|\$)?\s*([\d,]+(?:\.\d+)?)\s*(k|m|lac|lakh|crore)?/gi
+      /([\d,]+(?:\.\d+)?)\s*\.?\s*(cr|crore|کروڑ|k|m|lac|lakh)(?=\b|[^\w]|$)/gi
+    ),
+    ...text.matchAll(
+      /(?:budget|price|upto|under|around|of)\s*(?:PKR|Rs\.?|\$)?\s*([\d,]+(?:\.\d+)?)\s*(k|m|lac|lakh|crore|cr)?/gi
     ),
   ];
   const budgets = budgetMatches
@@ -113,13 +116,27 @@ function cleanLocationName(raw: string): string | undefined {
 }
 
 function extractLocation(text: string): string | undefined {
+  const boundary = String.raw`(?=\s*(?:,|\.|$|\s+(?:with|and|for|to|of|by|budget|having|which|where)))`;
   const propertyNear = text.match(
-    /(?:apartment|flat|house|villa|plot|property|office|commercial)\s+in\s+([A-Za-z][A-Za-z\s-]{1,40}?)(?=\s+(?:with|and|for|to|of|by|budget|,|\.|$))/i
+    new RegExp(
+      String.raw`(?:apartment|flat|house|villa|plot|property|office|commercial)\s+in\s+([A-Za-z][A-Za-z0-9\s-]{1,40}?)${boundary}`,
+      "i"
+    )
   );
   const fromProperty = propertyNear?.[1] ? cleanLocationName(propertyNear[1]) : undefined;
   if (fromProperty) return fromProperty;
 
-  const candidates = [...text.matchAll(/\bin\s+([A-Za-z][A-Za-z\s-]{2,40}?)(?=\s+(?:with|and|for|to|of|by|budget|,|\.|$))/gi)]
+  const looking = text.match(
+    new RegExp(String.raw`looking\s+in\s+([A-Za-z][A-Za-z0-9\s-]{1,40}?)${boundary}`, "i")
+  );
+  const fromLooking = looking?.[1] ? cleanLocationName(looking[1]) : undefined;
+  if (fromLooking) return fromLooking;
+
+  const candidates = [
+    ...text.matchAll(
+      new RegExp(String.raw`\bin\s+([A-Za-z][A-Za-z0-9\s-]{2,40}?)${boundary}`, "gi")
+    ),
+  ]
     .map((m) => cleanLocationName(m[1]))
     .filter((name): name is string => Boolean(name));
 
@@ -128,9 +145,18 @@ function extractLocation(text: string): string | undefined {
 
 function extractTimeline(text: string): string | undefined {
   const match = text.match(
-    /(?:by the end of (?:the )?\w+|within\s+\d+\s+\w+|in\s+\d+\s+\w+|asap|immediately|this month|next month|end of (?:the )?month)/i
+    /(?:by the end of (?:the )?\w+|within\s+\d+\s+\w+|in\s+\d+\s+\w+|asap|immediately|this month|next month|end of (?:the )?month|اس مہینے کے آخر تک)/i
   );
   return match?.[0]?.trim();
+}
+
+/** True when transcript clearly contains a back-and-forth conversation. */
+export function hasMeaningfulConversation(transcript?: string | null): boolean {
+  const text = String(transcript || "").trim();
+  if (text.length < 80) return false;
+  const userTurns = (text.match(/^\s*(user|customer|human)\s*:/gim) || []).length;
+  const aiTurns = (text.match(/^\s*(ai|assistant|agent)\s*:/gim) || []).length;
+  return userTurns >= 1 && aiTurns >= 1;
 }
 
 export async function analyzeWithOptionalLLM(
@@ -274,7 +300,7 @@ function normalizeBudget(raw: string, unit?: string): number | undefined {
   if (u === "k") return n * 1_000;
   if (u === "m") return n * 1_000_000;
   if (u === "lac" || u === "lakh") return n * 100_000;
-  if (u === "crore") return n * 10_000_000;
+  if (u === "crore" || u === "cr" || u === "کروڑ") return n * 10_000_000;
   return n;
 }
 
